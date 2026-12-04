@@ -150,10 +150,14 @@ function exitDialHost(srv) {
    BUILD: مُهرِ زمانِ بیلد (UTC)
    BUILD_REV: اثرِ انگشتِ sha256 محتوای worker.js + ui — معیارِ دقیقِ «نسخه‌ی
    تازه» در بررسیِ آپدیت است (بدونِ تکیه بر تاریخ؛ چند پوش در یک روز هم دیده می‌شود) */
-const VERSION = '3.0.29';
-const BUILD = '2026.11.22-17:45';
-const BUILD_REV = '4bfd155d360f0ebad2482329ffbfca9d12d73f9f1423db3ddb72bbe70a33af81';
+const VERSION = '3.0.32';
+const BUILD = '2026.12.04-16:41';
+const BUILD_REV = '95283a652fd44e088e84c53b69651a0f659ae1dc9a967c9dc9eaa88564649f34';
 const BOOT = Date.now();
+/* ⚠️ در runtime کلاودفلر ساعت در فازِ ارزیابیِ ماژول صفر است (Date.now() === 0)،
+   پس BOOT همیشه 0 می‌ماند و «uptimeSec» در /health عددِ عظیمِ بی‌معنا می‌داد
+   (مثلاً ۱۷۹۶۴۰۰۸۵۴). زمانِ شروع را اولین درخواست ثبت می‌کند. */
+let BOOT_AT = 0;
 /* شاخه‌ی پیش‌فرض برای بررسیِ نسخه */
 const UPD_DEFAULT_BRANCH = 'main';
 /* مخزنِ آپدیت خودکارِ پنل (همین ریپو) + کشِ نتیجه‌ی بررسی — سطحِ ماژول تا
@@ -739,6 +743,13 @@ const CONNS = new Map();              // uuid -> Map<ip, Map<connId, lastTs>>
 let CONN_LAST_ERR = null;             // آخرین خطا — در کارت سلامت نمایش داده می‌شود
 let CONN_DENIES = 0;                  // تعداد رد شدن‌ها (اثباتِ فعال بودن محدودیت)
 let CONN_ACQUIRES = 0;
+/* ═══ شمارنده‌های «کلاینت رفت» ═══════════════════════════════════════════════
+   wsClosed : هر سوکتی که نگهبانِ tunnelHandler بست (همهٔ قطع‌ها).
+   wsGone   : زیرمجموعه‌ای که *پیش از* آماده شدنِ پایپ‌لاین رفت — همان پنجره‌ای
+              که باگِ ۱۱۰۱ داشت. اگر این عدد بالا برود و ۱۱۰۱ کم شود، یعنی
+              همان مسیر درست بسته می‌شود. قابلِ دیدن از /health بدونِ لاگِ زنده. */
+let WS_GONE = 0;
+let WS_CLOSED = 0;
 let CONN_EVICTS = 0;                  // تعداد بیرون‌راندنِ آی‌پی‌های کهنه
 /* ⚠️ نامِ بک‌اندی که بایند بود ولی در عمل شکست خورد و شمارش به حافظه افتاد.
    null = سالم. این پرچم مستقیماً به کارتِ سلامت و /health می‌رود؛ بدون آن،
@@ -6806,7 +6817,7 @@ async function apiRoute(req, env, url, ctx) {
     if (limiterIntended(env) === 'd1') await liveEnsure(env);
     return json({
     ok: true, version: VERSION, build: BUILD, rev: BUILD_REV,
-    uptimeSec: Math.floor((Date.now() - BOOT) / 1000),
+    uptimeSec: BOOT_AT ? Math.floor((Date.now() - BOOT_AT) / 1000) : 0,
     storage: backendOf(env),
     /* ═══ تشخیصِ «چرا خطا می‌گیرم» بدونِ دسترسی به لاگ‌ها ═══════════════════
        runtime: آیا کد زیرِ nodejs_compat اجرا می‌شود؟ (compat date ≥ 2026-08-04
@@ -6839,7 +6850,7 @@ async function apiRoute(req, env, url, ctx) {
     limiterFailures: LIVE_FAILS,
     limiterDegraded: limiterDegraded(env) || !!LIMITER_DEGRADED,
     lastLimitError: CONN_LAST_ERR,
-    counters: { acquires: CONN_ACQUIRES, denies: CONN_DENIES, evicts: CONN_EVICTS },
+    counters: { acquires: CONN_ACQUIRES, denies: CONN_DENIES, evicts: CONN_EVICTS, wsClosed: WS_CLOSED, wsGone: WS_GONE },
     users: st.users.length, panic: s.auth.panic,
     db: {
       writesToday: WRITE_COUNT.n,
@@ -11029,12 +11040,51 @@ async function tunnelHandler(request, env, st, ctx) {
   /* طبق مستندات Cloudflare: binaryType قبل از accept() */
   server.binaryType = 'arraybuffer';
   server.accept();
-  /* Anti-1101 round3 (نهان): لیسنرِ خطایِ خاموش — بلافاصله بعد از accept().
-     بین accept() و اتصالِ لیسنرِ error در ReadableStream یک پنجره‌ی بدونِ
-     محافظ هست؛ اگر سوکت در همین پنجره error بدهد، خطایِ کنترل‌نشده بالا
-     می‌رود و isolate را می‌کشد. لیسنرِ خالی مثل نهان (worker.txt خط 6154)
-     این پنجره را می‌بندد؛ ReadableStream بعداً لیسنرِ خودش را سوار می‌کند. */
-  server.addEventListener('error', () => {});
+  /* ═══════════════════════════════════════════════════════════════════════════
+     بستنِ تضمین‌شده‌ی سوکت — بلافاصله بعد از accept()، پیش از هر await.
+
+     ⚠️ این همان ۱۱۰۱ ای است که در تولید «چند ثانیه بعد» می‌آمد و در تستِ
+     محلی هرگز دیده نمی‌شد:
+
+     مستنداتِ خودِ کلاودفلر، ۱۱۰۱ را دو حالت می‌داند؛ یکی‌شان صریحاً
+     «The script will never generate a response» است و علتش را این‌طور
+     می‌نویسد: «WebSocket connections never closed — missing server.close()
+     in the 'close' event handler».
+
+     در نسخه‌ی قبلی، اولین لیسنرِ close/error فقط داخلِ
+     `new ReadableStream({ start })` سوار می‌شد — یعنی *بعد* از
+     `await boot` (نوشتن در D1)، ساختِ mapها و کلِ مسیرِ dial/connect().
+     هر کلاینتی که در همین پنجره قطع می‌کرد (کلاینتِ VPN که بعد از چند ثانیه
+     بی‌پاسخ‌ماندن تسلیم می‌شود، یا سوئیچِ شبکه روی موبایل) رویدادِ close را
+     روی یک سوکتِ *بدونِ لیسنر* می‌فرستاد: رویداد از دست می‌رفت، `closed`
+     هرگز true نمی‌شد، `finish()` اجرا نمی‌شد و `server.close()` هرگز صدا
+     زده نمی‌شد. آن‌وقت درخواست تا ابد «باز» می‌ماند و runtime با ۱۱۰۱
+     می‌بنددش.
+
+     چرا محلی دیده نمی‌شد؟ چون `wrangler.dev.toml` تاریخِ سازگاریِ
+     ۲۰۲۶-۱۱-۲۲ دارد و از ۲۰۲۶-۰۴-۰۷ به بعد فلگِ
+     `web_socket_auto_reply_to_close` خودکار روشن است؛ runtime خودش
+     دست‌دادنِ close را تمام می‌کند و باگ را می‌پوشاند. `wrangler.toml`
+     تولید روی ۲۰۲۶-۰۱-۱۵ بود — یعنی *زیرِ* آن مرز و بدونِ آن محافظ.
+     ═══════════════════════════════════════════════════════════════════════════ */
+  let gone = false;
+  /* وضعیتِ مشترکِ این اتصال با session(): «رفته» و «پایپ‌لاین آماده شد».
+     شمارندهٔ wsGone فقط قطع‌های *قبل از* آماده شدنِ پایپ‌لاین را می‌شمارد —
+     همان پنجره‌ای که باگ داشت؛ قطعِ عادیِ پایانِ نشست در آن حساب نمی‌شود. */
+  const conn = { gone: false, pipe: false };
+  const onGone = () => {
+    if (gone) return;
+    gone = true;
+    conn.gone = true;
+    try { WS_CLOSED++; } catch (e) {}
+    if (!conn.pipe) { try { WS_GONE++; } catch (e) {} }
+    /* close() اینجا کارِ اصلی است: دست‌دادنِ close را تمام می‌کند تا درخواست
+       همان‌جا تمام شود. اگر سوکت قبلاً بسته شده باشد، throw می‌کند — بلعیده
+       می‌شود و چیزی را نمی‌شکند. */
+    try { server.close(1001, 'client gone'); } catch (e) {}
+  };
+  server.addEventListener('close', onGone);
+  server.addEventListener('error', onGone);
 
   /* IP واقعی کلاینت — فقط هدرهایی که خودِ کلاودفلر می‌گذارد قابل اعتمادند
      (x-forwarded-for را خودِ کلاینت هم می‌تواند جعل کند) */
@@ -11071,7 +11121,7 @@ async function tunnelHandler(request, env, st, ctx) {
 
   /* همه‌ی کارهای سنگین در پس‌زمینه — بدون مسدود کردن handshake */
   session(server, request.headers.get('sec-websocket-protocol') || '', st, env, ctx, clientIp,
-    boot, selfHost, connMeta)
+    boot, selfHost, connMeta, conn)
     .catch((eS) => { try { noteErr('session', eS); server.close(); } catch (e) {} }); // ضد-1101 (نهان): خطای تونل هرگز به fetch برنگردد
 
   return new Response(null, { status: 101, webSocket: client });
@@ -11137,9 +11187,13 @@ function clientIpOf(request) {
   return 'unknown';
 }
 
-async function session(ws, early, st, env, ctx, clientIp, boot, selfHost, connMeta) {
+async function session(ws, early, st, env, ctx, clientIp, boot, selfHost, connMeta, conn) {
   /* ⚠️ state از caller می‌آید — بدون await اضافی که پیام‌های اولیه را گم می‌کند */
   const state = st;
+  /* کلاینت پیش از آماده شدنِ پایپ‌لاین رفت؟ tunnelHandler سوکت را همان‌جا
+     بسته است؛ ادامه دادن یعنی dial/connect و شمارشِ سهمیه برای اتصالی که
+     صاحبش رفته — پس زودتر برمی‌گردیم. */
+  const goneNow = () => { try { return !!(conn && conn.gone); } catch (e) { return false; } };
 
   /* ⚠️ بافر پیام‌های زودرس: پایپ‌لاینِ ReadableStream بعد از await ساخته می‌شود،
      ولی کلاینت ممکن است هدر VLESS را بلافاصله بعد از ۱۰۱ بفرستد (مخصوصاً
@@ -11151,6 +11205,9 @@ async function session(ws, early, st, env, ctx, clientIp, boot, selfHost, connMe
 
   /* صبر برای ساخت جدول‌ها — accept() قبلاً انجام شده، پس handshake آسیب نمی‌بیند */
   if (boot) await boot;
+  /* در همین فاصله (که می‌تواند صدها میلی‌ثانیه طول بکشد) کلاینت ممکن است
+     قطع شده باشد؛ در آن صورت هیچ کاری لازم نیست. */
+  if (goneNow()) { try { ws.close(); } catch (e) {} return; }
 
   /* کاربرانِ واجدِ شرایط:
      – حالتِ عادی: انقضا تمام‌نشده باشد
@@ -11900,6 +11957,9 @@ async function session(ws, early, st, env, ctx, clientIp, boot, selfHost, connMe
     start(controller) {
       /* پیام‌هایی که قبل از ساخت پایپ‌لاین رسیده بودند را اول تحویل بده */
       pipeReady = true;
+      /* از این لحظه لیسنرِ close/error اینجا سوار است، پس قطعِ بعدی عادی است و
+         نباید در شمارندهٔ «قطعِ زودهنگام» (wsGone) حساب شود */
+      if (conn) conn.pipe = true;
       while (earlyBuf.length) { try { controller.enqueue(earlyBuf.shift()); } catch (e) {} }
       ws.addEventListener('message', (ev) => {
         if (closed) return;
@@ -12140,9 +12200,28 @@ export class ConnLimiter {
   }
 }
 
-/* ════════════════════════════ ورودی ════════════════ */
-export default {
-  async fetch(request, env, ctx) {
+/* ════════════════════════════ ورودی ════════════════
+   ═══════════════════════════════════════════════════════════════════════════
+   دو لایه‌ی ورودی: `handleFetch` منطقِ واقعی است و `fetch` فقط یک نگهبان.
+
+   چرا نگهبان لازم است (۱۱۰۱ که هیچ try/catch ای نمی‌گرفت):
+   مستنداتِ کلاودفلر برای ۱۱۰۱ دو حالت می‌آورد و یکی‌شان این است:
+   «The script will never generate a response» — یعنی همه‌ی کدِ درخواست اجرا
+   شد، هیچ رویدادی در صف نماند، ولی هیچ Response ای برنگشت. این دقیقاً وقتی
+   رخ می‌دهد که یک مسیر (امروز یا در آینده، با هر بازنویسی) بدونِ Response
+   به آخر برسد؛ مقدارِ برگشتی `undefined` می‌شود و runtime آن را با ۱۱۰۱
+   به کاربر نشان می‌دهد — نه ۵۰۰، نه ۴۰۴.
+
+   نگهبان این را ساختاراً غیرممکن می‌کند: خروجی هر مسیری که Response نباشد
+   (undefined/null/شیءِ اشتباه) به یک ۴۰۴ِ بی‌خطر تبدیل می‌شود، و هر استثنای
+   فراری هم همین‌جا گرفته می‌شود. یک نقطه، به‌جای ۱۲٬۰۰۰ خط.
+   ═══════════════════════════════════════════════════════════════════════════ */
+const NOT_FOUND = () => new Response('Not Found', {
+  status: 404,
+  headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+});
+
+async function handleFetch(request, env, ctx) {
     // Anti-1101 round2 (Nahan): parse URL inside try — malformed URL must be 404, never a throw
     let url = null, cf = null;
     try {
@@ -12263,6 +12342,28 @@ export default {
          waitUntil را نپذیرد؛ bg() آن حالت را می‌بلعد. */
       try { bg(ctx, flushDB(env)); } catch (e) {}
     }
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    /* ثبتِ زمانِ شروع برای uptimeSec — ساعت در فازِ ماژول صفر است (بالا را ببینید) */
+    if (!BOOT_AT) { try { BOOT_AT = Date.now(); } catch (e) {} }
+    let res = null;
+    try {
+      res = await handleFetch(request, env, ctx);
+    } catch (e) {
+      /* آخرین سد: استثنایی که از handleFetch بیرون زده (مثلاً از finally یا
+         از یک مسیرِ تازه) هرگز نباید ۱۱۰۱ شود. */
+      try { noteErr('fetch', e); } catch (e2) {}
+      try { return NOT_FOUND(); } catch (e3) { return new Response(null, { status: 404 }); }
+    }
+    /* ═══ همان ۱۱۰۱ ای که مستندات «never generate a response» می‌نامد ═══
+       هر مسیری که Response برنگرداند (undefined/null/شیءِ اشتباه) اینجا به
+       یک ۴۰۴ِ سالم تبدیل می‌شود. بدونِ این خط، runtime به کاربر صفحه‌ی
+       Error 1101 نشان می‌دهد. */
+    if (res instanceof Response) return res;
+    try { noteErr('fetch:no-response', new Error('handler returned ' + (res === null ? 'null' : typeof res))); } catch (e) {}
+    try { return NOT_FOUND(); } catch (e) { return new Response(null, { status: 404 }); }
   },
 
   /* ═══════════════════════════════════════════════════════════════════════
