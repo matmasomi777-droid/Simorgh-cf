@@ -1,50 +1,120 @@
 /**
  * ═══════════════════════════════════════════════════════════════════════════
- *  probe-worker.js — «آزمونِ خالی» برای جدا کردنِ تقصیرها
+ *  probe-worker.js — آزمونِ پله‌ای برای جدا کردنِ تقصیرها (نسخهٔ ۲)
  *  ───────────────────────────────────────────────────────────────────────────
- *  اگر پنلِ اصلی خطای 1101 می‌دهد و نمی‌دانید از کد است یا از حساب/شبکه،
- *  همین فایلِ ۳۰ خطی را در یک ورکرِ تازه پیست کنید و آدرسش را باز کنید:
+ *  وقتی پنل ۱۱۰۱ می‌دهد و حتی /health هم جواب نمی‌دهد، باید بفهمیم *کجا*
+ *  می‌شکند. این فایل را در یک ورکرِ **تازه** پیست کنید (نه روی ورکرِ پنل) و
+ *  چهار آدرس را به‌ترتیب باز کنید:
  *
- *    • اگر همین هم 1101 داد  → مشکل از حساب/پلتفرم است، نه از کدِ پنل.
- *        (گزارش‌های واقعیِ همین الگو: پنل‌های تازه‌ساخته بلافاصله 1101 می‌دهند،
- *         وابسته به اکانت، و هم‌زمان ایمیلِ abuse هم می‌آید.)
- *        راه‌حل: ورکر/اکانتِ تازه با نامِ بی‌ربط، دامنهٔ اختصاصی به‌جای
- *        workers.dev، و بررسیِ Settings → Runtime → Compatibility flags.
+ *    /a  → هیچ قابلیتِ خاصی را لمس نمی‌کند        (پایه)
+ *    /b  → WebSocketPair                          (وب‌سوکت)
+ *    /c  → import('cloudflare:sockets') + connect (سوکتِ TCP)
+ *    /d  → CompressionStream + crypto + بایندینگ‌ها + وضعیتِ runtime
  *
- *    • اگر «PROBE OK» داد → حساب سالم است و مشکل در استقرارِ پنل است:
- *        نسخهٔ درستِ _worker.obf.js را پیست نکرده‌اید، یا بایندینگ/تنظیماتِ
- *        Runtime (مثلاً nodejs_compatِ اضافی) با compatibility_date ناسازگار است.
+ *  تفسیر:
+ *    • /a هم ۱۱۰۱ داد        → حساب/دامنه/ورکر مشکل دارد، نه کد.
+ *                              (نامِ بی‌ربط، دامنهٔ اختصاصی، اکانتِ تازه)
+ *    • /a سالم، /b یا /c ۱۱۰۱ → خودِ runtime قابلیت را نمی‌دهد
+ *                              (تاریخِ سازگاری/فلگ‌ها را در /d ببینید)
+ *    • هر چهار سالم           → حساب و runtime سالم‌اند؛ مشکل در استقرارِ
+ *                              باندلِ پنل است (فایلِ پیست‌شده/بایندینگ‌ها).
  *
- *  خروجی شاملِ چیزهایی است که معمولاً علتِ 1101 می‌شوند: تاریخِ سازگاری،
- *  فعال بودنِ nodejs_compat، و این‌که WebSocketPair/connect در دسترس‌اند.
+ *  ⚠️ هیچ import ای در بالای ماژول نیست — عمداً. اگر importِ
+ *  `cloudflare:sockets` در فازِ ارزیابیِ ماژول شکست بخورد، *همهٔ* مسیرها
+ *  ۱۱۰۱ می‌دهند و هیچ‌وقت نمی‌فهمیم علتش همین بود. این‌جا با import پویا و
+ *  داخلِ try/catch تست می‌شود تا فقط همان پله بیفتد.
  * ═══════════════════════════════════════════════════════════════════════════
  */
-import { connect } from 'cloudflare:sockets';
+
+const j = (o) => new Response(JSON.stringify(o, null, 2), {
+  headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+});
 
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    const out = {
-      ok: true,
+    const step = (url.pathname.match(/^\/([a-d])/) || [, 'a'])[1];
+    const base = {
       probe: 'PROBE OK',
+      step: '/' + step,
       time: new Date().toISOString(),
       colo: (request.cf && request.cf.colo) || '?',
       country: (request.cf && request.cf.country) || '?',
-      path: url.pathname,
+    };
+
+    /* ── /a : پایه. اگر این هم ۱۱۰۱ داد، هیچ چیزِ این پروژه مقصر نیست ── */
+    if (step === 'a') {
+      return j({ ...base, result: 'پایه سالم است — runtime کد را اجرا می‌کند', next: 'حالا /b را باز کنید' });
+    }
+
+    /* ── /b : وب‌سوکت (قلبِ تونل) ── */
+    if (step === 'b') {
+      let pair = 'ok';
+      try {
+        if (typeof WebSocketPair !== 'function') throw new Error('WebSocketPair تعریف نشده');
+        const p = new WebSocketPair();
+        pair = Array.isArray(p) || (p[0] && p[1]) ? 'ok' : 'نتیجهٔ نامعتبر';
+      } catch (e) {
+        pair = 'خطا: ' + String((e && e.message) || e);
+      }
+      return j({ ...base, webSocketPair: pair, next: 'حالا /c را باز کنید' });
+    }
+
+    /* ── /c : سوکتِ TCP به مقصد (connect) — با importِ پویا ── */
+    if (step === 'c') {
+      let mod = 'ok', dial = 'تست نشد';
+      try {
+        const m = await import('cloudflare:sockets');
+        mod = typeof m.connect === 'function' ? 'ok' : 'connect پیدا نشد';
+        if (typeof m.connect === 'function') {
+          try {
+            /* مقصدِ امن و همیشه‌در‌دسترس: خودِ کلاودفلر روی 443 */
+            const sock = m.connect({ hostname: 'one.one.one.one', port: 443 });
+            const to = new Promise((_, rj) => setTimeout(() => rj(new Error('timeout')), 4000));
+            await Promise.race([sock.opened, to]);
+            dial = 'ok — اتصالِ خروجی برقرار شد';
+            try { sock.close(); } catch (e) {}
+          } catch (e) {
+            dial = 'خطا در اتصال: ' + String((e && e.message) || e);
+          }
+        }
+      } catch (e) {
+        mod = 'خطا: ' + String((e && e.message) || e);
+      }
+      return j({ ...base, socketsModule: mod, dial, next: 'حالا /d را باز کنید' });
+    }
+
+    /* ── /d : فشرده‌سازی، رمزنگاری، بایندینگ‌ها و وضعیتِ runtime ── */
+    let gz = 'ok';
+    try {
+      const stream = new Blob(['probe']).stream().pipeThrough(new CompressionStream('gzip'));
+      const buf = new Uint8Array(await new Response(stream).arrayBuffer());
+      gz = buf.length ? 'ok (' + buf.length + ' بایت)' : 'خروجی خالی';
+    } catch (e) {
+      gz = 'خطا: ' + String((e && e.message) || e);
+    }
+    let sha = 'ok';
+    try {
+      await crypto.subtle.digest('SHA-256', new Uint8Array([1, 2, 3]));
+    } catch (e) {
+      sha = 'خطا: ' + String((e && e.message) || e);
+    }
+    return j({
+      ...base,
+      gzip: gz,
+      cryptoSubtle: sha,
+      /* ⚠️ nodejs_compat: برای تاریخ‌های ≥ 2026-08-04 خودکار روشن است.
+         اگر این‌جا true است و در داشبورد هم فلگِ nodejs_compat را دستی روشن
+         کرده‌اید، همان فلگِ تکراری می‌تواند خطای راه‌اندازی بدهد. */
       runtime: {
-        /* nodejs_compat برای تاریخ‌های ≥ 2026-08-04 خودکار روشن است */
         nodejsCompat: typeof process !== 'undefined' && !!(process && process.versions),
         nodeVersion: (typeof process !== 'undefined' && process.versions && process.versions.node) || null,
         buffer: typeof Buffer !== 'undefined',
         compression: typeof CompressionStream === 'function',
         webSocketPair: typeof WebSocketPair === 'function',
-        sockets: typeof connect === 'function',
-        cryptoSubtle: !!(globalThis.crypto && globalThis.crypto.subtle),
       },
       bindings: Object.keys(env || {}),
-    };
-    return new Response(JSON.stringify(out, null, 2), {
-      headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+      hint: 'اگر nodejsCompat=true است و فلگ را دستی هم روشن کرده‌اید، فلگ را بردارید یا تاریخ را روی 2026-04-07 بگذارید',
     });
   },
 };

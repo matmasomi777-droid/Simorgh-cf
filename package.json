@@ -21,12 +21,14 @@
     "test:workerd": "node tests-manual/workerd-1101.cjs",
     "test:early-close": "node tests-manual/early-close-1101.cjs",
     "dev:workerd": "wrangler dev --config wrangler.dev.toml --port 8787 --ip 127.0.0.1",
-    "test:api:obf": "npm run build && node tests-manual/api-routes.cjs _worker.obf.js"
+    "test:api:obf": "npm run build && node tests-manual/api-routes.cjs _worker.obf.js",
+    "build:plain": "node scripts/build-plain.mjs"
   },
   "devDependencies": {
     "acorn": "^8.18.0",
     "javascript-obfuscator": "^4.1.1",
     "jsdom": "^30.0.1",
+    "terser": "^5.51.4",
     "wrangler": "^4.166.0"
   }
 }
